@@ -81,6 +81,7 @@ jobs:
           RUST_VERSION: ${{ steps.config.outputs.rust }}
         run: |
           packages=("platforms;android-$PLATFORM" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION")
+          if [[ "$PLATFORM" != 35 ]]; then packages+=("platforms;android-35"); fi
           if [[ "$PLATFORM" != 36 ]]; then
             packages+=("platforms;android-36" "build-tools;36.0.0")
           fi
