@@ -80,15 +80,41 @@ jobs:
           NDK_VERSION: ${{ steps.config.outputs.ndk }}
           RUST_VERSION: ${{ steps.config.outputs.rust }}
         run: |
-          packages=("platforms;android-$PLATFORM" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION")
-          if [[ "$PLATFORM" != 35 ]]; then packages+=("platforms;android-35"); fi
-          if [[ "$PLATFORM" != 36 ]]; then
-            packages+=("platforms;android-36" "build-tools;36.0.0")
+          packages=()
+          for sdk in $(printf '%s\n' "$PLATFORM" 35 36 | sort -u); do
+            if [[ ! -f "$ANDROID_HOME/platforms/android-$sdk/android.jar" ]]; then
+              packages+=("platforms;android-$sdk")
+            fi
+          done
+          for tools in $(printf '%s\n' "$BUILD_TOOLS" 36.0.0 | sort -u); do
+            if [[ ! -x "$ANDROID_HOME/build-tools/$tools/aapt2" ]]; then
+              packages+=("build-tools;$tools")
+            fi
+          done
+          ndk_path="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [[ ! -f "$ndk_path/source.properties" ]]; then
+            packages+=("ndk;$NDK_VERSION")
           fi
-          sdkmanager --install "${packages[@]}"
+          if (( ${#packages[@]} )); then
+            sdkmanager=
+            if [[ -d "$ANDROID_HOME/cmdline-tools" ]]; then
+              sdkmanager="$(find -L "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+            fi
+            if [[ ! -x "$sdkmanager" ]]; then
+              cli="$(mktemp -d "$RUNNER_TEMP/android-cli.XXXXXX")"
+              curl --fail --silent --show-error --location --retry 2 \
+                https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip -o "$cli/tools.zip"
+              printf '%s  %s\n' '0877a1d048fe4a24efe2eff536ca4223f7adeb58648bb81909d33c446918cfa8' \
+                "$cli/tools.zip" | sha256sum --check -
+              unzip -q "$cli/tools.zip" -d "$cli"
+              sdkmanager="$cli/cmdline-tools/bin/sdkmanager"
+            fi
+            "$sdkmanager" --sdk_root="$ANDROID_HOME" --install "${packages[@]}"
+          fi
+          test -f "$ndk_path/source.properties"
           rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ndk_path" >> "$GITHUB_ENV"
 
       - name: Apply the fork's Android identity and update source
         shell: bash
