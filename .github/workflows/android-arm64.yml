@@ -1,0 +1,194 @@
+name: Android ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the signed APK to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-arm64-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_APPLICATION_ID: com.spfew.pr
+
+jobs:
+  build:
+    if: github.repository == 'waysdroid/FlClash'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.config.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read the synced source's build versions
+        id: config
+        shell: bash
+        run: |
+          flutter_version="$(sed -nE "s/^  FLUTTER_VERSION: '([^']+)'$/\1/p" .github/workflows/build.yaml)"
+          go_version="$(sed -nE "s/^  GO_VERSION: '([^']+)'$/\1/p" .github/workflows/build.yaml)"
+          ndk="$(sed -nE 's/^ndkVersion = "([^"]+)"$/\1/p' android/gradle/libs.versions.toml)"
+          sdk="$(sed -nE 's/^compileSdk = "([0-9]+)"$/\1/p' android/gradle/libs.versions.toml)"
+          release="$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' pubspec.yaml)"
+          rust_version="$(sed -nE 's/^channel = "([^"]+)"$/\1/p' plugins/rust_api/rust/rust-toolchain.toml)"
+          : "${flutter_version:?FLUTTER_VERSION}" "${go_version:?GO_VERSION}" "${ndk:?ndkVersion}"
+          : "${sdk:?compileSdk}" "${release:?pubspec version}" "${rust_version:?Rust version}"
+          platform="$sdk"
+          if (( sdk >= 37 )); then platform="$sdk.0"; fi
+          {
+            echo "flutter=$flutter_version"
+            echo "go=$go_version"
+            echo "ndk=$ndk"
+            echo "platform=$platform"
+            echo "build_tools=$sdk.0.0"
+            echo "rust=$rust_version"
+            echo "tag=v$release"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.config.outputs.go }}
+          cache-dependency-path: core/go.sum
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.config.outputs.flutter }}
+          cache: true
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Install the Android and Rust toolchains
+        shell: bash
+        env:
+          PLATFORM: ${{ steps.config.outputs.platform }}
+          BUILD_TOOLS: ${{ steps.config.outputs.build_tools }}
+          NDK_VERSION: ${{ steps.config.outputs.ndk }}
+          RUST_VERSION: ${{ steps.config.outputs.rust }}
+        run: |
+          packages=("platforms;android-$PLATFORM" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION")
+          if [[ "$PLATFORM" != 36 ]]; then
+            packages+=("platforms;android-36" "build-tools;36.0.0")
+          fi
+          sdkmanager --install "${packages[@]}"
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Apply the fork's Android identity and update source
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          gradle = Path('android/app/build.gradle.kts')
+          config, count = re.subn(
+              r'(?m)^(\s*applicationId\s*=\s*)"[^"]+"$',
+              lambda match: f'{match[1]}"{os.environ["ANDROID_APPLICATION_ID"]}"',
+              gradle.read_text(),
+          )
+          if count != 1:
+              raise SystemExit('Expected one Android applicationId in app/build.gradle.kts')
+          gradle.write_text(config)
+
+          constants = Path('lib/common/constant.dart')
+          source = constants.read_text()
+          if "'RELEASE_REPOSITORY'" not in source:
+              source, count = re.subn(
+                  r"(?m)^const repository = '([^']+)';$",
+                  r"const repository = String.fromEnvironment(\n"
+                  r"  'RELEASE_REPOSITORY',\n  defaultValue: '\1',\n);",
+                  source,
+              )
+              if count != 1:
+                  raise SystemExit('Could not set the release repository for in-app updates')
+              constants.write_text(source)
+          PY
+
+      - name: Configure release signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" ]]; then
+            echo "::error::Set FLCLASH_ANDROID_KEYSTORE_BASE64 and FLCLASH_ANDROID_KEYSTORE_PASSWORD in Actions secrets."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+          {
+            printf 'keyAlias=flclash-release\n'
+            printf 'storePassword=%s\nkeyPassword=%s\n' "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD"
+          } >> android/local.properties
+
+      - name: Build and verify the release APK
+        shell: bash
+        env:
+          TAG: ${{ steps.config.outputs.tag }}
+          BUILD_TOOLS: ${{ steps.config.outputs.build_tools }}
+        run: |
+          version="${TAG#v}"
+          build="$(date -u +%Y%m%d%H)"
+          committed="$(sed -nE 's/^version: .+\+([0-9]+)$/\1/p' pubspec.yaml)"
+          if (( build <= committed )); then build=$((committed + 1)); fi
+          flutter pub get
+          flutter build apk --release --no-pub --split-per-abi --target-platform=android-arm64 \
+            --build-name "$version" --build-number "$build" --dart-define=APP_ENV=stable \
+            --dart-define="RELEASE_TAG=$TAG" --dart-define="RELEASE_REPOSITORY=$GITHUB_REPOSITORY"
+          mkdir -p dist
+          asset="FlClash-$version-android-arm64.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/$asset"
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          "$tools/apksigner" verify --print-certs "dist/$asset"
+          badging="$("$tools/aapt2" dump badging "dist/$asset")"
+          grep -Fq "package: name='$ANDROID_APPLICATION_ID'" <<< "$badging"
+          grep -Fxq "native-code: 'arm64-v8a'" <<< "$badging"
+          (cd dist && sha256sum "$asset" > "FlClash-$version-SHA256SUMS")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-android-arm64
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish_release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FlClash-android-arm64
+          path: dist
+
+      - name: Publish APK and checksum
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          version="${TAG#v}"
+          (cd dist && sha256sum --check "FlClash-$version-SHA256SUMS")
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "FlClash $TAG (Android ARM64)" \
+            --notes "Android arm64-v8a release for $ANDROID_APPLICATION_ID, built from $GITHUB_SHA. Verify the APK with the included SHA-256 checksum." \
+            "dist/FlClash-$version-android-arm64.apk" "dist/FlClash-$version-SHA256SUMS"
