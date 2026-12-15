@@ -20,6 +20,7 @@ concurrency:
 env:
   ANDROID_APPLICATION_ID: com.spfew.pr
   ANDROID_APP_NAME: Aspfew
+  ANDROID_CERT_SHA256: 094abfa54e05259b5f97a23dced9a27eab1f88b9d0bd7f32de4c117d56bcf003
 
 jobs:
   build:
@@ -174,31 +175,23 @@ jobs:
               constants.write_text(source)
           PY
 
-      - name: Configure release signing
-        id: signing
+      - name: Validate the Aspfew release key
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_PASSWORD }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release || false }}
         run: |
-          umask 077
-          artifact="$ANDROID_APP_NAME-android-arm64"
-          if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" ]]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
-          elif [[ -z "$KEYSTORE_BASE64" && -z "$KEYSTORE_PASSWORD" && "$PUBLISH_RELEASE" == false ]]; then
-            artifact="$ANDROID_APP_NAME-android-arm64-test"
-            export KEYSTORE_PASSWORD
-            KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
-            keytool -genkeypair -keystore android/app/keystore.jks -storetype PKCS12 \
-              -storepass:env KEYSTORE_PASSWORD -alias flclash-release \
-              -keyalg RSA -keysize 3072 -validity 30 -dname "CN=$ANDROID_APP_NAME test build"
-            echo "::notice::This test APK uses a temporary key and cannot update an installed release."
-          else
-            echo "::error::Set both FLCLASH_ANDROID_KEYSTORE_BASE64 and FLCLASH_ANDROID_KEYSTORE_PASSWORD in Actions secrets."
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" ]]; then
+            echo "::error::Set FLCLASH_ANDROID_KEYSTORE_BASE64 and FLCLASH_ANDROID_KEYSTORE_PASSWORD in Actions secrets. No temporary key will be used."
             exit 1
           fi
-          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+          keytool -exportcert -keystore android/app/keystore.jks -storepass:env KEYSTORE_PASSWORD \
+            -alias flclash-release | sha256sum | grep -Fq "$ANDROID_CERT_SHA256" || {
+              echo "::error::The keystore does not match the Aspfew release certificate."
+              exit 1
+            }
           {
             printf 'keyAlias=flclash-release\n'
             printf 'storePassword=%s\nkeyPassword=%s\n' "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD"
@@ -223,7 +216,8 @@ jobs:
           asset="FlClash-$version-android-arm64.apk"
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/$asset"
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
-          "$tools/apksigner" verify --print-certs "dist/$asset"
+          certs="$("$tools/apksigner" verify --print-certs "dist/$asset")"
+          grep -F "certificate SHA-256 digest: $ANDROID_CERT_SHA256" <<< "$certs"
           badging="$("$tools/aapt2" dump badging "dist/$asset")"
           grep -Fq "package: name='$ANDROID_APPLICATION_ID'" <<< "$badging"
           grep -Fxq "application-label:'$ANDROID_APP_NAME'" <<< "$badging"
@@ -231,9 +225,14 @@ jobs:
           echo "Verified $ANDROID_APP_NAME ($ANDROID_APPLICATION_ID), $version, arm64-v8a"
           (cd dist && sha256sum "$asset" > "FlClash-$version-SHA256SUMS")
 
+      - name: Remove signing files
+        if: always()
+        shell: bash
+        run: rm -f android/app/keystore.jks android/local.properties
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.signing.outputs.artifact }}
+          name: ${{ env.ANDROID_APP_NAME }}-android-arm64
           path: dist/
           if-no-files-found: error
 
