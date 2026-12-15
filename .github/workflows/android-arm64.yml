@@ -1,6 +1,8 @@
-name: Android ARM64
+name: Aspfew Android ARM64
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish_release:
@@ -17,6 +19,7 @@ concurrency:
 
 env:
   ANDROID_APPLICATION_ID: com.spfew.pr
+  ANDROID_APP_NAME: Aspfew
 
 jobs:
   build:
@@ -34,14 +37,13 @@ jobs:
         id: config
         shell: bash
         run: |
-          flutter_version="$(sed -nE "s/^  FLUTTER_VERSION: '([^']+)'$/\1/p" .github/workflows/build.yaml)"
-          go_version="$(sed -nE "s/^  GO_VERSION: '([^']+)'$/\1/p" .github/workflows/build.yaml)"
+          flutter_version="$(yq -er '.env.FLUTTER_VERSION' .github/workflows/build.yaml)"
+          go_version="$(yq -er '.env.GO_VERSION' .github/workflows/build.yaml)"
           ndk="$(sed -nE 's/^ndkVersion = "([^"]+)"$/\1/p' android/gradle/libs.versions.toml)"
           sdk="$(sed -nE 's/^compileSdk = "([0-9]+)"$/\1/p' android/gradle/libs.versions.toml)"
           release="$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' pubspec.yaml)"
-          rust_version="$(sed -nE 's/^channel = "([^"]+)"$/\1/p' plugins/rust_api/rust/rust-toolchain.toml)"
           : "${flutter_version:?FLUTTER_VERSION}" "${go_version:?GO_VERSION}" "${ndk:?ndkVersion}"
-          : "${sdk:?compileSdk}" "${release:?pubspec version}" "${rust_version:?Rust version}"
+          : "${sdk:?compileSdk}" "${release:?pubspec version}"
           platform="$sdk"
           if (( sdk >= 37 )); then platform="$sdk.0"; fi
           {
@@ -50,9 +52,17 @@ jobs:
             echo "ndk=$ndk"
             echo "platform=$platform"
             echo "build_tools=$sdk.0.0"
-            echo "rust=$rust_version"
             echo "tag=v$release"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Fetch and verify Concord's CA bundle
+        shell: bash
+        run: |
+          bundle=concord/assets/ca-certificates.crt
+          file="$(yq -er '.env.CA_BUNDLE' .github/workflows/build.yaml)"
+          digest="$(yq -er '.env.CA_BUNDLE_SHA256' .github/workflows/build.yaml)"
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$file"
+          echo "$digest  $bundle" | sha256sum --check -
 
       - uses: actions/setup-java@v4
         with:
@@ -62,7 +72,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ steps.config.outputs.go }}
-          cache-dependency-path: core/go.sum
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
 
       - uses: subosito/flutter-action@v2
         with:
@@ -78,7 +88,6 @@ jobs:
           PLATFORM: ${{ steps.config.outputs.platform }}
           BUILD_TOOLS: ${{ steps.config.outputs.build_tools }}
           NDK_VERSION: ${{ steps.config.outputs.ndk }}
-          RUST_VERSION: ${{ steps.config.outputs.rust }}
         run: |
           packages=()
           for sdk in $(printf '%s\n' "$PLATFORM" 35 36 | sort -u); do
@@ -112,8 +121,9 @@ jobs:
             "$sdkmanager" --sdk_root="$ANDROID_HOME" --install "${packages[@]}"
           fi
           test -f "$ndk_path/source.properties"
-          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
-          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+          for crate in concord android/core/jni plugins/rust_api/rust; do
+            (cd "$crate" && rustup show active-toolchain)
+          done
           echo "ANDROID_NDK_HOME=$ndk_path" >> "$GITHUB_ENV"
 
       - name: Apply the fork's Android identity and update source
@@ -133,6 +143,22 @@ jobs:
           if count != 1:
               raise SystemExit('Expected one Android applicationId in app/build.gradle.kts')
           gradle.write_text(config)
+
+          name = os.environ['ANDROID_APP_NAME']
+          strings = Path('android/common/src/main/res/values/strings.xml')
+          strings.write_text(strings.read_text().replace('FlClash', name))
+          for path in (
+              'android/app/src/main/kotlin/com/follow/clash/models/State.kt',
+              'android/service/src/main/java/com/follow/clash/service/models/NotificationParams.kt',
+              'android/service/src/main/java/com/follow/clash/service/modules/NotificationModule.kt',
+          ):
+              file = Path(path)
+              file.write_text(file.read_text().replace('"FlClash"', f'"{name}"'))
+
+          # Keep the internal appName for WebDAV paths, subscription requests and Core sockets.
+          for path in ('application', 'pages/error', 'views/about', 'views/config/on_demand'):
+              file = Path(f'lib/{path}.dart')
+              file.write_text(re.sub(r'\bappName\b', f"'{name}'", file.read_text()))
 
           constants = Path('lib/common/constant.dart')
           source = constants.read_text()
@@ -154,19 +180,19 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_PASSWORD }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release || false }}
         run: |
           umask 077
-          artifact=FlClash-android-arm64
+          artifact="$ANDROID_APP_NAME-android-arm64"
           if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" ]]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
           elif [[ -z "$KEYSTORE_BASE64" && -z "$KEYSTORE_PASSWORD" && "$PUBLISH_RELEASE" == false ]]; then
-            artifact=FlClash-android-arm64-test
+            artifact="$ANDROID_APP_NAME-android-arm64-test"
             export KEYSTORE_PASSWORD
             KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
             keytool -genkeypair -keystore android/app/keystore.jks -storetype PKCS12 \
               -storepass:env KEYSTORE_PASSWORD -alias flclash-release \
-              -keyalg RSA -keysize 3072 -validity 30 -dname 'CN=FlClash test build'
+              -keyalg RSA -keysize 3072 -validity 30 -dname "CN=$ANDROID_APP_NAME test build"
             echo "::notice::This test APK uses a temporary key and cannot update an installed release."
           else
             echo "::error::Set both FLCLASH_ANDROID_KEYSTORE_BASE64 and FLCLASH_ANDROID_KEYSTORE_PASSWORD in Actions secrets."
@@ -189,6 +215,7 @@ jobs:
           committed="$(sed -nE 's/^version: .+\+([0-9]+)$/\1/p' pubspec.yaml)"
           if (( build <= committed )); then build=$((committed + 1)); fi
           flutter pub get
+          flutter analyze --no-fatal-infos
           flutter build apk --release --no-pub --split-per-abi --target-platform=android-arm64 \
             --build-name "$version" --build-number "$build" --dart-define=APP_ENV=stable \
             --dart-define="RELEASE_TAG=$TAG" --dart-define="RELEASE_REPOSITORY=$GITHUB_REPOSITORY"
@@ -199,7 +226,9 @@ jobs:
           "$tools/apksigner" verify --print-certs "dist/$asset"
           badging="$("$tools/aapt2" dump badging "dist/$asset")"
           grep -Fq "package: name='$ANDROID_APPLICATION_ID'" <<< "$badging"
+          grep -Fxq "application-label:'$ANDROID_APP_NAME'" <<< "$badging"
           grep -Fxq "native-code: 'arm64-v8a'" <<< "$badging"
+          echo "Verified $ANDROID_APP_NAME ($ANDROID_APPLICATION_ID), $version, arm64-v8a"
           (cd dist && sha256sum "$asset" > "FlClash-$version-SHA256SUMS")
 
       - uses: actions/upload-artifact@v4
@@ -209,7 +238,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: inputs.publish_release
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -217,7 +246,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: FlClash-android-arm64
+          name: ${{ env.ANDROID_APP_NAME }}-android-arm64
           path: dist
 
       - name: Publish APK and checksum
@@ -229,6 +258,6 @@ jobs:
           version="${TAG#v}"
           (cd dist && sha256sum --check "FlClash-$version-SHA256SUMS")
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "FlClash $TAG (Android ARM64)" \
+            --title "$ANDROID_APP_NAME $TAG (Android ARM64)" \
             --notes "Android arm64-v8a release for $ANDROID_APPLICATION_ID, built from $GITHUB_SHA. Verify the APK with the included SHA-256 checksum." \
             "dist/FlClash-$version-android-arm64.apk" "dist/FlClash-$version-SHA256SUMS"
