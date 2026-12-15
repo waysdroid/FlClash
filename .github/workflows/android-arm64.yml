@@ -216,7 +216,7 @@ jobs:
           if (( build <= committed )); then build=$((committed + 1)); fi
           flutter pub get
           flutter analyze --no-fatal-infos
-          flutter build apk --release --no-pub --split-per-abi --target-platform=android-arm64 \
+          flutter build apk --release --split-per-abi --target-platform=android-arm64 \
             --build-name "$version" --build-number "$build" --dart-define=APP_ENV=stable \
             --dart-define="RELEASE_TAG=$TAG" --dart-define="RELEASE_REPOSITORY=$GITHUB_REPOSITORY"
           mkdir -p dist
