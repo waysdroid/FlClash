@@ -92,10 +92,13 @@ jobs:
             exit 1
           fi
           if gh api "$repo/git/ref/tags/$tag" --silent 2>/dev/null; then
-            [[ "$(gh api "$repo/commits/$tag" --jq .sha)" == "$commit" ]] || {
-              echo "::error::The existing fork tag $tag points to a different commit."
-              exit 1
-            }
+            if [[ "$(gh api "$repo/commits/$tag" --jq .sha)" != "$commit" ]]; then
+              marker="https://github.com/$GITHUB_REPOSITORY/commit/$commit"
+              [[ -n "${release:-}" && "$(jq -r .body <<< "$release")" == *"$marker"* ]] || {
+                echo "::error::The existing release does not match upstream $tag."
+                exit 1
+              }
+            fi
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -167,9 +170,12 @@ jobs:
           SOURCE: ${{ needs.stable.outputs.commit }}
           FILES: ${{ needs.stable.outputs.files }}
         run: |
-          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$SOURCE" ]]
           prefix="FlClash-${TAG#v}"
           release="repos/$GH_REPO/releases/tags/$TAG"
+          marker="https://github.com/$GH_REPO/commit/$SOURCE"
+          if [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" != "$SOURCE" ]]; then
+            [[ "$(gh api "$release" --jq .body)" == *"$marker"* ]]
+          fi
           names="$(gh api "$release" --jq '.assets[].name')"
           read -ra files <<< "$FILES"
           missing=()
@@ -190,4 +196,4 @@ jobs:
           done
           gh release upload "$TAG" "$sums" --clobber
           gh release edit "$TAG" --title "Aspfew $TAG" \
-            --notes "Aspfew for Android arm64-v8a (com.spfew.pr), macOS (Apple silicon and Intel), and Windows (x64 and ARM64). Built from $SOURCE. Desktop packages are not notarized or publisher-signed. Verify downloads with the SHA-256 file."
+            --notes "Aspfew for Android arm64-v8a (com.spfew.pr), macOS (Apple silicon and Intel), and Windows (x64 and ARM64). Built from $marker. Desktop packages are not notarized or publisher-signed. Verify downloads with the SHA-256 file."
