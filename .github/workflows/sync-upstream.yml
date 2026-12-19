@@ -1,0 +1,109 @@
+name: Sync upstream and release Aspfew
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aspfew-sync-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'waysdroid/FlClash' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      head: ${{ steps.merge.outputs.head }}
+    steps:
+      - name: Sync main from the fork parent without forcing changes
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          parent="$(gh api "$repo" --jq .parent.full_name)"
+          [[ "$parent" == concord-net/FlClash ]] || { echo "::error::Unexpected fork parent $parent"; exit 1; }
+          before="$(gh api "$repo/commits/main" --jq .sha)"
+          ahead="$(gh api "$repo/compare/$before...concord-net:main" --jq .ahead_by)"
+          if (( ahead > 0 )); then
+            gh api --method POST "$repo/merge-upstream" -f branch=main
+          fi
+          head="$(gh api "$repo/commits/main" --jq .sha)"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          if [[ "$head" != "$before" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "main: $before -> $head" >> "$GITHUB_STEP_SUMMARY"
+
+  stable:
+    needs: sync
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.latest.outputs.tag }}
+      commit: ${{ steps.latest.outputs.commit }}
+    steps:
+      - name: Find the latest unpublished stable version
+        id: latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.sync.outputs.head }}
+        run: |
+          upstream=repos/concord-net/FlClash
+          repo="repos/$GITHUB_REPOSITORY"
+          tag="$(gh api "$upstream/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected stable tag $tag"; exit 1; }
+          releases="$(gh api "$repo/releases?per_page=100" --paginate --jq '.[].tag_name')"
+          if grep -Fxq "$tag" <<< "$releases"; then
+            echo "Keeping existing release $tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          commit="$(gh api "$upstream/commits/$tag" --jq .sha)"
+          behind="$(gh api "$repo/compare/$commit...$HEAD_SHA" --jq .behind_by)"
+          if [[ "$behind" != 0 ]]; then
+            echo "::error::$tag is not part of the synced main branch."
+            exit 1
+          fi
+          if gh api "$repo/git/ref/tags/$tag" --silent 2>/dev/null; then
+            [[ "$(gh api "$repo/commits/$tag" --jq .sha)" == "$commit" ]] || {
+              echo "::error::The existing fork tag $tag points to a different commit."
+              exit 1
+            }
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Stable release: $tag at $commit" >> "$GITHUB_STEP_SUMMARY"
+
+  # A merge with GITHUB_TOKEN does not trigger the fork's push workflow.
+  build-main:
+    needs: [sync, stable]
+    if: >-
+      ${{ !cancelled() && needs.sync.outputs.changed == 'true' &&
+      needs.sync.outputs.head != needs.stable.outputs.commit }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/android-arm64.yml
+    with:
+      source_sha: ${{ needs.sync.outputs.head }}
+    secrets: &signing
+      FLCLASH_ANDROID_KEYSTORE_BASE64: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_BASE64 }}
+      FLCLASH_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_PASSWORD }}
+
+  publish-stable:
+    needs: stable
+    if: needs.stable.outputs.tag
+    permissions:
+      contents: write
+    uses: ./.github/workflows/android-arm64.yml
+    with:
+      source_sha: ${{ needs.stable.outputs.commit }}
+      release_tag: ${{ needs.stable.outputs.tag }}
+    secrets: *signing
