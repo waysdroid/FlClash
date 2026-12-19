@@ -3,7 +3,7 @@ name: Aspfew Android ARM64
 on:
   push:
     branches: [main]
-    paths-ignore: [.github/workflows/sync-upstream.yml]
+    paths-ignore: [.github/workflows/sync-upstream.yml, .github/workflows/desktop.yml]
   workflow_call:
     inputs:
       source_sha:

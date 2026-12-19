@@ -1,0 +1,209 @@
+name: Aspfew Desktop
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: [.github/workflows/sync-upstream.yml, .github/workflows/android-arm64.yml]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      release_tag:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aspfew-desktop-${{ inputs.release_tag || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  config:
+    if: github.repository == 'waysdroid/FlClash' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      flutter: ${{ steps.pins.outputs.flutter }}
+      go: ${{ steps.pins.outputs.go }}
+      llvm: ${{ steps.pins.outputs.llvm }}
+      llvm_sha: ${{ steps.pins.outputs.llvm_sha }}
+      ca: ${{ steps.pins.outputs.ca }}
+      ca_sha: ${{ steps.pins.outputs.ca_sha }}
+      version: ${{ steps.pins.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - id: pins
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          config=.github/workflows/build.yaml
+          version="$(yq -er .version pubspec.yaml)"
+          [[ -z "$TAG" || "$TAG" == "v${version%+*}" ]]
+          echo "version=${version%+*}" >> "$GITHUB_OUTPUT"
+          for pin in flutter:FLUTTER_VERSION go:GO_VERSION ca:CA_BUNDLE ca_sha:CA_BUNDLE_SHA256 \
+              llvm:LLVM_MINGW_VERSION llvm_sha:LLVM_MINGW_SHA256; do
+            value="$(yq -er ".env.${pin#*:}" "$config")"
+            echo "${pin%:*}=$value" >> "$GITHUB_OUTPUT"
+          done
+
+  package:
+    needs: config
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: macos, arch: arm64, runner: macos-latest}
+          - {platform: macos, arch: amd64, runner: macos-latest}
+          - {platform: windows, arch: amd64, runner: windows-2022}
+          - {platform: windows, arch: arm64, runner: windows-11-arm}
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.config.outputs.version }}
+    steps:
+      - name: Prepare Windows paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install native Rust for Windows ARM64
+        if: matrix.runner == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://win.rustup.rs/aarch64' -OutFile rustup-init.exe
+          .\rustup-init.exe -y --default-toolchain stable
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.cargo\bin"
+      - name: Install NASM
+        if: matrix.runner == 'windows-2022'
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ runner.os == 'Windows' && 'master' || 'stable' }}
+          flutter-version: ${{ needs.config.outputs.flutter }}
+          cache: true
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app || sudo xcode-select -s /Applications/Xcode_26.2.app
+          if [[ "$ARCH" == amd64 ]]; then plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist; fi
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ needs.config.outputs.go }}
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
+      - name: Install LLVM MinGW
+        if: matrix.runner == 'windows-11-arm'
+        shell: pwsh
+        env:
+          LLVM: ${{ needs.config.outputs.llvm }}
+          DIGEST: ${{ needs.config.outputs.llvm_sha }}
+        run: |
+          $name = "llvm-mingw-$env:LLVM-ucrt-aarch64"
+          $zip = "$env:RUNNER_TEMP\$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM/$name.zip" -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $env:DIGEST) { throw 'LLVM MinGW checksum mismatch' }
+          tar -xf $zip -C $env:RUNNER_TEMP
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\$name\bin"
+          Add-Content $env:GITHUB_PATH 'C:\Program Files\LLVM\bin'
+
+      - name: Configure Aspfew and verify the CA bundle
+        shell: bash
+        env:
+          CA: ${{ needs.config.outputs.ca }}
+          CA_SHA: ${{ needs.config.outputs.ca_sha }}
+        run: |
+          curl -fsSL --retry 3 "https://curl.se/ca/$CA" -o concord/assets/ca-certificates.crt
+          python=python3
+          if [[ "$PLATFORM" == windows ]]; then python=python; fi
+          "$python" - <<'PY'
+          import hashlib, os, re
+          from pathlib import Path
+
+          if hashlib.sha256(Path('concord/assets/ca-certificates.crt').read_bytes()).hexdigest() != os.environ['CA_SHA']:
+              raise SystemExit('CA bundle checksum mismatch')
+
+          def replace(path, old, new):
+              file = Path(path)
+              text = file.read_text(encoding='utf-8')
+              if old not in text:
+                  raise SystemExit(f'Check upstream packaging in {file}: missing {old}')
+              file.write_text(text.replace(old, new), encoding='utf-8')
+
+          replace('lib/common/constant.dart', "const repository = 'concord-net/FlClash';",
+                  "const repository = 'waysdroid/FlClash';")
+          for name in ('application', 'pages/error', 'views/about', 'views/config/on_demand',
+                       'manager/window_manager', 'common/tray', 'common/launch'):
+              file = Path(f'lib/{name}.dart')
+              text = re.sub(r'\bappName\b', "'Aspfew'", file.read_text(encoding='utf-8'))
+              file.write_text(text, encoding='utf-8')
+
+          if os.environ['PLATFORM'] == 'macos':
+              info = 'macos/Runner/Configs/AppInfo.xcconfig'
+              replace(info, 'PRODUCT_NAME = FlClash', 'PRODUCT_NAME = Aspfew')
+              replace(info, 'com.follow.clash', 'com.spfew.pr')
+              project = 'macos/Runner.xcodeproj/project.pbxproj'
+              replace(project, 'CFBundleDisplayName = FlClash', 'CFBundleDisplayName = Aspfew')
+              for file in (project, 'macos/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme'):
+                  replace(file, 'FlClash.app', 'Aspfew.app')
+              replace('macos/packaging/dmg/make_config.yaml', 'FlClash', 'Aspfew')
+          else:
+              config = 'windows/packaging/exe/make_config.yaml'
+              replace(config, '728B3532-C74B-4870-9068-BE70FE12A3E6', 'D19E4BFC-8997-49FB-B135-AFF980CA6AD4')
+              replace(config, 'concord-net/FlClash', 'waysdroid/FlClash')
+              replace(config, 'publisher: chen08209', 'publisher: waysdroid')
+              for key in ('app_name', 'display_name', 'executable_name'):
+                  replace(config, f'{key}: FlClash', f'{key}: Aspfew')
+              replace('windows/CMakeLists.txt', 'set(BINARY_NAME "FlClash")', 'set(BINARY_NAME "Aspfew")')
+              replace('windows/runner/main.cpp', 'L"FlClash"', 'L"Aspfew"')
+              rc = 'windows/runner/Runner.rc'
+              replace(rc, '"FlClash', '"Aspfew')
+              replace(rc, '"clash"', '"Aspfew"')
+              replace(rc, '"com.follow"', '"com.spfew"')
+              setup = 'windows/packaging/exe/inno_setup.iss'
+              replace(setup, '-Name FlClash,', '-Name Aspfew,')
+              replace(setup, 'com.follow', 'com.spfew')
+              replace(setup, r'com.spfew\clash', r'com.spfew\Aspfew')
+          PY
+
+      - name: Build and verify desktop packages
+        shell: bash
+        run: |
+          flutter pub get
+          dart tool/package.dart "$PLATFORM" --arch "$ARCH" --tag "v$VERSION" --env stable -v
+          cd dist
+          base="FlClash-$VERSION-$PLATFORM-$ARCH"
+          if [[ "$PLATFORM" == macos ]]; then
+            hdiutil verify "$base.dmg"
+            info=../build/macos/Build/Products/Release/Aspfew.app/Contents/Info.plist
+            [[ "$(plutil -extract CFBundleIdentifier raw "$info")" == com.spfew.pr ]]
+          else
+            test -s "$base-setup.exe"
+            python -m zipfile -t "$base-portable.zip"
+            python -m zipfile -l "$base-portable.zip" > "$RUNNER_TEMP/entries.txt"
+            grep -i 'Aspfew.exe' "$RUNNER_TEMP/entries.txt"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aspfew-Desktop-${{ matrix.platform }}-${{ matrix.arch }}${{ inputs.release_tag && '-release' || '' }}
+          if-no-files-found: error
+          path: |
+            dist/*.dmg
+            dist/*.exe
+            dist/*.zip

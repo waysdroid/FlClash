@@ -48,6 +48,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.latest.outputs.tag }}
+      android: ${{ steps.latest.outputs.android }}
+      files: ${{ steps.latest.outputs.files }}
       commit: ${{ steps.latest.outputs.commit }}
     steps:
       - name: Find the latest unpublished stable version
@@ -62,9 +64,26 @@ jobs:
           tag="$(gh api "$upstream/releases/latest" --jq .tag_name)"
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected stable tag $tag"; exit 1; }
           releases="$(gh api "$repo/releases?per_page=100" --paginate --jq '.[].tag_name')"
+          prefix="FlClash-${tag#v}"
+          files=("$prefix"-{macos-{amd64,arm64}.dmg,windows-{amd64,arm64}-{setup.exe,portable.zip}})
+          echo "files=${files[*]}" >> "$GITHUB_OUTPUT"
           if grep -Fxq "$tag" <<< "$releases"; then
-            echo "Keeping existing release $tag" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            release="$(gh api "$repo/releases/tags/$tag")"
+            assets="$(jq -r '.assets[].name' <<< "$release")"
+            grep -Fxq "$prefix-android-arm64.apk" <<< "$assets" || {
+              echo "::error::Existing $tag does not contain the expected Android build."
+              exit 1
+            }
+            complete=true
+            for file in "${files[@]}" "$prefix-SHA256SUMS"; do
+              grep -Fxq "$file" <<< "$assets" || complete=false
+            done
+            if [[ "$complete" == true && "$(jq -r .name <<< "$release")" == "Aspfew $tag" ]]; then
+              echo "Release $tag is complete" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          else
+            echo "android=true" >> "$GITHUB_OUTPUT"
           fi
           commit="$(gh api "$upstream/commits/$tag" --jq .sha)"
           behind="$(gh api "$repo/compare/$commit...$HEAD_SHA" --jq .behind_by)"
@@ -85,7 +104,7 @@ jobs:
   # A merge with GITHUB_TOKEN does not trigger the fork's push workflow.
   build-main:
     needs: [sync, stable]
-    if: >-
+    if: &build_main >-
       ${{ !cancelled() && needs.sync.outputs.changed == 'true' &&
       needs.sync.outputs.head != needs.stable.outputs.commit }}
     permissions:
@@ -99,7 +118,7 @@ jobs:
 
   publish-stable:
     needs: stable
-    if: needs.stable.outputs.tag
+    if: needs.stable.outputs.android == 'true' && needs.stable.outputs.tag
     permissions:
       contents: write
     uses: ./.github/workflows/android-arm64.yml
@@ -107,3 +126,68 @@ jobs:
       source_sha: ${{ needs.stable.outputs.commit }}
       release_tag: ${{ needs.stable.outputs.tag }}
     secrets: *signing
+
+  desktop-main:
+    needs: [sync, stable]
+    if: *build_main
+    uses: ./.github/workflows/desktop.yml
+    with:
+      source_sha: ${{ needs.sync.outputs.head }}
+
+  desktop-stable:
+    needs: stable
+    if: needs.stable.outputs.tag
+    uses: ./.github/workflows/desktop.yml
+    with:
+      source_sha: ${{ needs.stable.outputs.commit }}
+      release_tag: ${{ needs.stable.outputs.tag }}
+
+  publish-desktop:
+    needs: [stable, publish-stable, desktop-stable]
+    if: >-
+      ${{ !cancelled() && needs.desktop-stable.result == 'success' &&
+      (needs.publish-stable.result == 'success' || needs.stable.outputs.android != 'true') }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Aspfew-Desktop-*-release
+          merge-multiple: true
+          path: dist
+
+      - name: Add desktop packages and update checksums
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.stable.outputs.tag }}
+          SOURCE: ${{ needs.stable.outputs.commit }}
+          FILES: ${{ needs.stable.outputs.files }}
+        run: |
+          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$SOURCE" ]]
+          prefix="FlClash-${TAG#v}"
+          release="repos/$GH_REPO/releases/tags/$TAG"
+          names="$(gh api "$release" --jq '.assets[].name')"
+          read -ra files <<< "$FILES"
+          missing=()
+          for file in "${files[@]}"; do
+            test -s "$file"
+            if ! grep -Fxq "$file" <<< "$names"; then missing+=("$file"); fi
+          done
+          if (( ${#missing[@]} )); then gh release upload "$TAG" "${missing[@]}"; fi
+          sums="$prefix-SHA256SUMS"
+          metadata="$(gh api "$release")"
+          for file in "$prefix-android-arm64.apk" "${files[@]}"; do
+            digest="$(jq -er --arg file "$file" '.assets[] | select(.name == $file) | .digest' <<< "$metadata")"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            echo "${digest#sha256:}  $file" >> "$sums"
+          done
+          for file in "${missing[@]}"; do
+            grep -Fxq "$(sha256sum "$file")" "$sums"
+          done
+          gh release upload "$TAG" "$sums" --clobber
+          gh release edit "$TAG" --title "Aspfew $TAG" \
+            --notes "Aspfew for Android arm64-v8a (com.spfew.pr), macOS (Apple silicon and Intel), and Windows (x64 and ARM64). Built from $SOURCE. Desktop packages are not notarized or publisher-signed. Verify downloads with the SHA-256 file."
