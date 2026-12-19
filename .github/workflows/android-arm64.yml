@@ -3,6 +3,20 @@ name: Aspfew Android ARM64
 on:
   push:
     branches: [main]
+    paths-ignore: [.github/workflows/sync-upstream.yml]
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      release_tag:
+        type: string
+        default: ''
+    secrets:
+      FLCLASH_ANDROID_KEYSTORE_BASE64:
+        required: true
+      FLCLASH_ANDROID_KEYSTORE_PASSWORD:
+        required: true
   workflow_dispatch:
     inputs:
       publish_release:
@@ -14,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-arm64-${{ github.repository }}
+  group: android-arm64-${{ github.repository }}-${{ inputs.release_tag || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -23,19 +37,60 @@ env:
   ANDROID_CERT_SHA256: 094abfa54e05259b5f97a23dced9a27eab1f88b9d0bd7f32de4c117d56bcf003
 
 jobs:
+  validate:
+    if: github.repository == 'waysdroid/FlClash' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate the Aspfew release key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          store="$RUNNER_TEMP/aspfew.jks"
+          trap 'rm -f "$store"' EXIT
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" ]]; then
+            echo "::error::Both FLCLASH_ANDROID_KEYSTORE_BASE64 and FLCLASH_ANDROID_KEYSTORE_PASSWORD are required."
+            exit 1
+          fi
+          if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$store"; then
+            echo "::error::Invalid Base64 in FLCLASH_ANDROID_KEYSTORE_BASE64."
+            exit 1
+          fi
+          KEYSTORE_PASSWORD="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '[:space:]')"
+          if ! [[ "$KEYSTORE_PASSWORD" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::FLCLASH_ANDROID_KEYSTORE_PASSWORD must contain the original 64 hex characters only."
+            exit 1
+          fi
+          if ! keytool -exportcert -keystore "$store" -storepass:env KEYSTORE_PASSWORD \
+              -alias flclash-release -file "$RUNNER_TEMP/aspfew.der" >/dev/null 2>&1; then
+            echo "::error::Could not open the keystore with the supplied password and alias flclash-release."
+            exit 1
+          fi
+          echo "$ANDROID_CERT_SHA256  $RUNNER_TEMP/aspfew.der" | sha256sum --check -
+
   build:
-    if: github.repository == 'waysdroid/FlClash'
+    needs: validate
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.config.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           submodules: recursive
           persist-credentials: false
 
+      - name: Record the checked-out source
+        id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Read the synced source's build versions
         id: config
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         shell: bash
         run: |
           flutter_version="$(yq -er '.env.FLUTTER_VERSION' .github/workflows/build.yaml)"
@@ -45,6 +100,10 @@ jobs:
           release="$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' pubspec.yaml)"
           : "${flutter_version:?FLUTTER_VERSION}" "${go_version:?GO_VERSION}" "${ndk:?ndkVersion}"
           : "${sdk:?compileSdk}" "${release:?pubspec version}"
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$release" ]]; then
+            echo "::error::The upstream tag and the checked-out pubspec version disagree."
+            exit 1
+          fi
           platform="$sdk"
           if (( sdk >= 37 )); then platform="$sdk.0"; fi
           {
@@ -143,6 +202,14 @@ jobs:
           )
           if count != 1:
               raise SystemExit('Expected one Android applicationId in app/build.gradle.kts')
+          # Disable the .dev fallback in this disposable checkout. The build job never receives the release key.
+          config, count = re.subn(
+              r'signingConfig = signingConfigs.getByName\("debug"\)\s+applicationIdSuffix = "\.dev"',
+              'signingConfig = null',
+              config,
+          )
+          if count != 1:
+              raise SystemExit('Check the upstream Android release signing fallback')
           gradle.write_text(config)
 
           name = os.environ['ANDROID_APP_NAME']
@@ -175,33 +242,10 @@ jobs:
               constants.write_text(source)
           PY
 
-      - name: Validate the Aspfew release key
-        shell: bash
-        env:
-          KEYSTORE_BASE64: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_PASSWORD }}
-        run: |
-          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" ]]; then
-            echo "::error::Set FLCLASH_ANDROID_KEYSTORE_BASE64 and FLCLASH_ANDROID_KEYSTORE_PASSWORD in Actions secrets. No temporary key will be used."
-            exit 1
-          fi
-          umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
-          keytool -exportcert -keystore android/app/keystore.jks -storepass:env KEYSTORE_PASSWORD \
-            -alias flclash-release | sha256sum | grep -Fq "$ANDROID_CERT_SHA256" || {
-              echo "::error::The keystore does not match the Aspfew release certificate."
-              exit 1
-            }
-          {
-            printf 'keyAlias=flclash-release\n'
-            printf 'storePassword=%s\nkeyPassword=%s\n' "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD"
-          } >> android/local.properties
-
-      - name: Build and verify the release APK
+      - name: Build the unsigned ARM64 APK
         shell: bash
         env:
           TAG: ${{ steps.config.outputs.tag }}
-          BUILD_TOOLS: ${{ steps.config.outputs.build_tools }}
         run: |
           version="${TAG#v}"
           build="$(date -u +%Y%m%d%H)"
@@ -212,10 +256,45 @@ jobs:
           flutter build apk --release --split-per-abi --target-platform=android-arm64 \
             --build-name "$version" --build-number "$build" --dart-define=APP_ENV=stable \
             --dart-define="RELEASE_TAG=$TAG" --dart-define="RELEASE_REPOSITORY=$GITHUB_REPOSITORY"
-          mkdir -p dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-arm64-${{ steps.source.outputs.commit }}
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-arm64-${{ needs.build.outputs.commit }}
+          path: unsigned
+
+      - name: Sign and verify the release APK
+        shell: bash
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          KEYSTORE_BASE64: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FLCLASH_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          store="$RUNNER_TEMP/aspfew.jks"
+          trap 'rm -f "$store"' EXIT
+          tools="$RUNNER_TEMP/android-37.0"
+          curl -fsSL --retry 3 https://dl.google.com/android/repository/build-tools_r37_linux.zip -o "$RUNNER_TEMP/tools.zip"
+          echo "01af179347cbcd9c208b7f8171f7b21f6dd1d2f85bcd15e88caa51d5d7b86060  $RUNNER_TEMP/tools.zip" | sha256sum --check -
+          unzip -q "$RUNNER_TEMP/tools.zip" -d "$RUNNER_TEMP"
+          version="${TAG#v}"
           asset="FlClash-$version-android-arm64.apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/$asset"
-          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          mkdir -p dist
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$store"
+          KEYSTORE_PASSWORD="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '[:space:]')"
+          "$tools/apksigner" sign --ks "$store" --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias flclash-release \
+            --v4-signing-enabled false --out "dist/$asset" unsigned/app-arm64-v8a-release.apk
+          "$tools/zipalign" -c -P 16 4 "dist/$asset"
           certs="$("$tools/apksigner" verify --print-certs "dist/$asset")"
           grep -F "certificate SHA-256 digest: $ANDROID_CERT_SHA256" <<< "$certs"
           badging="$("$tools/aapt2" dump badging "dist/$asset")"
@@ -225,38 +304,38 @@ jobs:
           echo "Verified $ANDROID_APP_NAME ($ANDROID_APPLICATION_ID), $version, arm64-v8a"
           (cd dist && sha256sum "$asset" > "FlClash-$version-SHA256SUMS")
 
-      - name: Remove signing files
-        if: always()
-        shell: bash
-        run: rm -f android/app/keystore.jks android/local.properties
-
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ANDROID_APP_NAME }}-android-arm64
+          name: ${{ env.ANDROID_APP_NAME }}-android-arm64${{ inputs.release_tag && '-release' || '' }}
           path: dist/
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
-    needs: build
+    if: inputs.release_tag || inputs.publish_release
+    needs: [build, sign]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ env.ANDROID_APP_NAME }}-android-arm64
+          name: ${{ env.ANDROID_APP_NAME }}-android-arm64${{ inputs.release_tag && '-release' || '' }}
           path: dist
 
       - name: Publish APK and checksum
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.build.outputs.commit }}
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           version="${TAG#v}"
           (cd dist && sha256sum --check "FlClash-$version-SHA256SUMS")
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Keeping existing release $TAG."
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" \
             --title "$ANDROID_APP_NAME $TAG (Android ARM64)" \
-            --notes "Android arm64-v8a release for $ANDROID_APPLICATION_ID, built from $GITHUB_SHA. Verify the APK with the included SHA-256 checksum." \
+            --notes "Android arm64-v8a release for $ANDROID_APPLICATION_ID, built from $SOURCE_SHA. Verify the APK with the included SHA-256 checksum." \
             "dist/FlClash-$version-android-arm64.apk" "dist/FlClash-$version-SHA256SUMS"
