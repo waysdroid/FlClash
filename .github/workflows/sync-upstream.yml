@@ -165,13 +165,35 @@ jobs:
       (needs.publish-stable.result == 'success' || needs.stable.outputs.android != 'true') }}
     permissions:
       contents: write
+      actions: read
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: Aspfew-Desktop-*-release
-          merge-multiple: true
-          path: dist
+      - name: Download and verify desktop archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: ${{ needs.stable.outputs.files }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          artifacts="$(gh api "$api/runs/$GITHUB_RUN_ID/artifacts?per_page=100")"
+          mkdir dist
+          read -ra files <<< "$FILES"
+          for target in {macos,windows}-{amd64,arm64}; do
+            name="Aspfew-Desktop-$target-release"
+            read -r id digest < <(jq -r --arg name "$name" '
+              .artifacts[] | select(.name == $name and .expired == false) | [.id, .digest] | @tsv' <<< "$artifacts")
+            [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            for delay in 0 5 15; do
+              sleep "$delay"
+              if gh api "$api/artifacts/$id/zip" > "$name.zip"; then break; fi
+            done
+            echo "${digest#sha256:}  $name.zip" | sha256sum --check -
+            for file in "${files[@]}"; do
+              if [[ "$file" == *"-$target"* ]]; then
+                unzip -p "$name.zip" "$file" > "dist/$file"
+              fi
+            done
+          done
 
       - name: Add desktop packages and update checksums
         shell: bash
