@@ -36,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: ${{ inputs.release_tag && 'concord-net/FlClash' || github.repository }}
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - id: pins
@@ -75,6 +76,7 @@ jobs:
         run: git config --global core.longpaths true
       - uses: actions/checkout@v4
         with:
+          repository: ${{ inputs.release_tag && 'concord-net/FlClash' || github.repository }}
           ref: ${{ inputs.source_sha || github.sha }}
           submodules: recursive
           persist-credentials: false
@@ -148,6 +150,8 @@ jobs:
 
           replace('lib/common/constant.dart', "const repository = 'concord-net/FlClash';",
                   "const repository = 'waysdroid/FlClash';")
+          titles = Path('lib/common/app_localizations.dart')
+          titles.write_text(titles.read_text(encoding='utf-8').replace(': appName;', ": 'Aspfew';"), encoding='utf-8')
           for name in ('application', 'pages/error', 'views/about', 'views/config/on_demand',
                        'manager/window_manager', 'common/tray', 'common/launch'):
               file = Path(f'lib/{name}.dart')

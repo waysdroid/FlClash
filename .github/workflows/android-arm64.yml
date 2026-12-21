@@ -79,6 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: ${{ inputs.release_tag && 'concord-net/FlClash' || github.repository }}
           ref: ${{ inputs.source_sha || github.sha }}
           submodules: recursive
           persist-credentials: false
@@ -181,7 +182,8 @@ jobs:
             "$sdkmanager" --sdk_root="$ANDROID_HOME" --install "${packages[@]}"
           fi
           test -f "$ndk_path/source.properties"
-          for crate in concord android/core/jni plugins/rust_api/rust; do
+          for crate in concord android/core/jni plugins/*/rust; do
+            test -f "$crate/Cargo.toml"
             (cd "$crate" && rustup show active-toolchain)
           done
           echo "ANDROID_NDK_HOME=$ndk_path" >> "$GITHUB_ENV"
@@ -213,6 +215,8 @@ jobs:
           gradle.write_text(config)
 
           name = os.environ['ANDROID_APP_NAME']
+          titles = Path('lib/common/app_localizations.dart')
+          titles.write_text(titles.read_text().replace(': appName;', f": '{name}';"))
           strings = Path('android/common/src/main/res/values/strings.xml')
           strings.write_text(strings.read_text().replace('FlClash', name))
           for path in (
@@ -328,6 +332,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.build.outputs.commit }}
           TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           version="${TAG#v}"
           (cd dist && sha256sum --check "FlClash-$version-SHA256SUMS")
@@ -339,8 +344,13 @@ jobs:
           if gh api "$repo/git/ref/tags/$TAG" --silent 2>/dev/null; then
             [[ "$(gh api "$repo/commits/$TAG" --jq .sha)" == "$SOURCE_SHA" ]]
           elif ! result="$(gh api --method POST "$repo/git/refs" -f ref="refs/tags/$TAG" -f sha="$SOURCE_SHA")"; then
-            [[ "$(jq -r .status <<< "$result")" == 403 ]] || exit 1
-            [[ "$(gh api "$repo/compare/$SOURCE_SHA...main" --jq .behind_by)" == 0 ]]
+            jq -e '(.status | tostring) == "403" or
+              ((.status | tostring) == "422" and (.message // "" | contains("without `workflows` permission")))' <<< "$result" >/dev/null
+            if [[ -n "$RELEASE_TAG" ]]; then
+              [[ "$TAG" == "$RELEASE_TAG" && "$(gh api "repos/concord-net/FlClash/commits/$TAG" --jq .sha)" == "$SOURCE_SHA" ]]
+            else
+              [[ "$(gh api "$repo/compare/$SOURCE_SHA...main" --jq .behind_by)" == 0 ]]
+            fi
             echo "::warning::Using the default branch for the release tag. Binary source is $SOURCE_SHA."
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \

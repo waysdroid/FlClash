@@ -21,12 +21,14 @@ jobs:
     outputs:
       changed: ${{ steps.merge.outputs.changed }}
       head: ${{ steps.merge.outputs.head }}
+      deferred: ${{ steps.merge.outputs.deferred }}
     steps:
       - name: Sync main from the fork parent without forcing changes
         id: merge
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
           parent="$(gh api "$repo" --jq .parent.full_name)"
@@ -34,11 +36,16 @@ jobs:
           before="$(gh api "$repo/commits/main" --jq .sha)"
           ahead="$(gh api "$repo/compare/$before...concord-net:main" --jq .ahead_by)"
           if (( ahead > 0 )); then
-            gh api --method POST "$repo/merge-upstream" -f branch=main
+            if ! result="$(GH_TOKEN="${SYNC_TOKEN:-$GH_TOKEN}" gh api --method POST "$repo/merge-upstream" -f branch=main)"; then
+              jq -e '(.status | tostring) == "422" and (.message // "" | contains("without `workflows` permission"))' <<< "$result" >/dev/null
+              echo "deferred=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::GitHub blocked workflow changes. Sync the fork or set UPSTREAM_SYNC_TOKEN. Stable builds will use the upstream tag."
+              echo "Main sync deferred due to workflow permissions. Checking upstream releases directly." >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           head="$(gh api "$repo/commits/main" --jq .sha)"
           echo "head=$head" >> "$GITHUB_OUTPUT"
-          if [[ "$head" != "$before" ]]; then
+          if [[ "$head" != "$before" && -z "$SYNC_TOKEN" ]]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
           echo "main: $before -> $head" >> "$GITHUB_STEP_SUMMARY"
@@ -58,6 +65,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.sync.outputs.head }}
+          DEFERRED: ${{ needs.sync.outputs.deferred }}
         run: |
           upstream=repos/concord-net/FlClash
           repo="repos/$GITHUB_REPOSITORY"
@@ -86,9 +94,14 @@ jobs:
             echo "android=true" >> "$GITHUB_OUTPUT"
           fi
           commit="$(gh api "$upstream/commits/$tag" --jq .sha)"
-          behind="$(gh api "$repo/compare/$commit...$HEAD_SHA" --jq .behind_by)"
+          base="$repo"
+          if [[ "$DEFERRED" == true ]]; then
+            base="$upstream"
+            HEAD_SHA="$(gh api "$upstream/commits/main" --jq .sha)"
+          fi
+          behind="$(gh api "$base/compare/$commit...$HEAD_SHA" --jq .behind_by)"
           if [[ "$behind" != 0 ]]; then
-            echo "::error::$tag is not part of the synced main branch."
+            echo "::error::$tag is not part of $base main."
             exit 1
           fi
           if gh api "$repo/git/ref/tags/$tag" --silent 2>/dev/null; then
